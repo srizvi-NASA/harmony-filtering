@@ -1,10 +1,8 @@
 # src/harmony_filtering_service/adapter.py
 import argparse
-import json
 import re
 import shutil
 from pathlib import Path
-from tempfile import mkdtemp
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -17,6 +15,13 @@ from harmony_filtering_service.adapter_utils import (
     load_and_prepare_settings,
 )  # see below
 from harmony_filtering_service.core import process_products
+from harmony_filtering_service.config_utility import (
+    find_filtering_config_url,
+    get_variable_name,
+    load_filtering_config,
+    metadata_from_filtering_config,
+    prepare_filtering_config,
+)
 from harmony_filtering_service.exceptions import FilteringUtilityError
 
 # ensure ENV=dev if nothing else
@@ -80,164 +85,136 @@ class FilteringAdapter(harmony_service_lib.BaseHarmonyAdapter):  # type: ignore[
         result = item.clone()
         result.assets = {}
 
-        ## 0) Determine variables that need processing
-        var_list = source.process("variables")
+        # 0) Determine variables that need processing
+        variable_objects = list(source.process("variables") or [])
 
-        if var_list:
-            var_list = list(map(lambda var: var.name, var_list))
-            self.logger.info("Processing variables %s", var_list)
-            myvariable = var_list[0]
-            self.logger.info("First variable is %s", myvariable)
+        if not variable_objects:
+            raise FilteringUtilityError(
+                "A requested UMM-Var is required because filtering configuration "
+                "is loaded from the variable's FILTERING CONFIGURATION RelatedURL."
+            )
+
+        variable_names = [get_variable_name(var) for var in variable_objects]
+        self.logger.info("Processing variables %s", variable_names)
+
+        # The current filtering engine processes one requested variable per invocation.
+        # Preserve that behavior while obtaining the configuration from the same
+        # UMM-Var metadata record.
+        selected_variable = variable_objects[0]
+        myvariable = get_variable_name(selected_variable)
+        self.logger.info("First variable is %s", myvariable)
+
+        filtering_config_url = find_filtering_config_url(selected_variable)
+        if filtering_config_url is not None:
+            self.logger.info("Filtering configuration URL: %s", filtering_config_url)
+            external_config = load_filtering_config(filtering_config_url)
         else:
             self.logger.info(
-                "THIS SHOULD NOT HAPPEN IN IMAGENATOR. Processing all variables."
+                "Variable '%s' has no FILTERING CONFIGURATION RelatedURL. "
+                "Skipping filtering.",
+                myvariable,
+            )
+            external_config = None
+
+        # 1) Product identity comes from the external filtering configuration.
+        # Runtime collection metadata is used only for generic level/version values.
+        metadata = None
+        if external_config is not None:
+            metadata = metadata_from_filtering_config(
+                external_config,
+                source["shortName"],
+                source["versionId"],
+            )
+            self.logger.info(
+                "Instrument: %s, Product: %s",
+                metadata["instrument"],
+                metadata["product"],
             )
 
-        # 1) download into a throw-away dir
-        workdir = mkdtemp()
-        try:
-            asset = next(v for v in item.assets.values() if "data" in (v.roles or []))
+        # 2) Download into the data dir
+        base = Path(__file__).parent.parent
+        settings_path = base / "config" / "settings.json"
+        settings = load_and_prepare_settings(settings_path)
+        data_dir = Path(settings["data_dir"])
+        data_dir.mkdir(parents=True, exist_ok=True)
 
-            parsed = urlparse(asset.href)
-            in_fname = Path(unquote(parsed.path)).name
-            # strip leading “digits_” if present
-            clean_fname = re.sub(r"^\d+_", "", in_fname)
-            # self.logger.info("Syedd: Extracted clean filename: %s", clean_fname)
+        asset = next((v for v in item.assets.values() if "data" in (v.roles or [])), None)
+        if asset is None:
+            raise FilteringUtilityError("No data asset found in item")
 
-            # 2) load and prepare settings.json (creates data_dir & output_dir)
-            base = Path(__file__).parent.parent
+        local_in = download(
+            asset.href,
+            data_dir,
+            logger=self.logger,
+            access_token=self.message.accessToken,
+        )
 
-            # 4) load your filtering config.json
-            cfg = json.loads(
-                (base / "config" / "config.json").read_text(encoding="utf-8")
-            )
+        # Always recover the original filename from the asset href
+        parsed = urlparse(asset.href)
+        in_fname = Path(unquote(parsed.path)).name
 
-            # 5) run your core filtering logic
-            # process_products(settings, cfg)
+        # Strip leading “digits_” if present
+        clean_fname = re.sub(r"^\d+_", "", in_fname)
+        self.logger.info("clean_fname: %s", clean_fname)
 
-            self.logger.info("clean_fname: %s", clean_fname)
+        # Rename the downloaded file in data_dir to the original/clean filename
+        staged_input = data_dir / clean_fname
+        shutil.move(local_in, staged_input)
 
-            ## Extract just the product name (e.g., NO2) from the filename
-            # product_match = re.match(r"TEMPO_([A-Z0-9]+)_L", clean_fname)
+        if external_config is not None:
+            # 3) Use the filtering configuration curated on the requested UMM-Var.
+            # Product identity and filtering rules both come from the external config.
+            filtered_cfg = prepare_filtering_config(external_config)
 
-            # if not product_match:
-            #    self.logger.error(
-            #        "Could not find product type from filename: %s", clean_fname
-            #    )
-            #    return
-
-            # product_type = product_match.group(1)
-            # self.logger.info("Detected product type: %s", product_type)
-
-            # Extract instrument + product right here
-            match = re.match(r"([A-Z0-9]+)_([A-Z0-9]+)_L", clean_fname)
-            if not match:
-                self.logger.error(
-                    "Could not parse instrument/product from filename: %s", clean_fname
+            # 4) Run the filtering rules on the product
+            try:
+                process_products(
+                    settings,
+                    filtered_cfg,
+                    metadata,
+                    clean_fname,
+                    myvariable,
                 )
-                instrument = "UNDEFINED"
-                # return
-            else:
-                instrument = match.group(1)
-                product_type = match.group(2)
-                self.logger.info(
-                    "Instrument: %s, Product: %s", instrument, product_type
-                )
+            except FilteringUtilityError as e:
+                self.logger.error(str(e))
+                raise
 
-            local_in = download(
-                asset.href,
-                workdir,
-                logger=self.logger,
-                access_token=self.message.accessToken,
+            # 5) find the one filtered file and stage it
+            out_dir = Path(settings["output_dir"])
+            base_stem = staged_input.stem
+            filtered = out_dir / f"{base_stem}_filtered.nc"
+
+            if not filtered.exists():
+                emsg = f"^^^^: Expected filtered output but none found at {filtered}"
+                self.logger.error(emsg)
+                return
+
+            final_file = filtered
+        else:
+            self.logger.info(
+                "No filtering configuration curated for variable '%s'. "
+                "Passing input through without filtering.",
+                myvariable,
             )
+            final_file = staged_input
 
-            # ─── Case 1: TEMPO instrument → normal filtering ───
-            if instrument == "TEMPO":
-                if product_type not in cfg:
-                    self.logger.error(
-                        "Product type '%s' NOT found in config", product_type
-                    )
-                    return
+        url = stage(
+            final_file,
+            final_file.name,
+            "application/x-netcdf",
+            location=self.message.stagingLocation,
+            logger=self.logger,
+        )
 
-                settings_path = base / "config" / "settings.json"
-                settings = load_and_prepare_settings(settings_path)
+        # add it to the STAC
+        result.assets["data"] = Asset(
+            href=url,
+            title=final_file.name,
+            media_type="application/x-netcdf",
+            roles=["data"],
+        )
 
-                # 3) move the downloaded file into data_dir
-                data_dir = Path(settings["data_dir"])
-                data_dir.mkdir(parents=True, exist_ok=True)
-
-                staged_input = data_dir / clean_fname
-                shutil.copy(local_in, staged_input)
-
-                if not staged_input.exists():
-                    self.logger.error(
-                        "^^^: Expected staged_input output but none found at %s",
-                        staged_input,
-                    )
-                    return
-
-                # self.logger.info("******* in_fname: %s", in_fname)
-                # self.logger.info("******* staged_input: %s", staged_input)
-
-                filtered_cfg = {product_type: cfg[product_type]}
-                # process_products(settings, filtered_cfg, clean_fname)
-                try:
-                    # process_products(settings, filtered_cfg, clean_fname)
-                    process_products(settings, filtered_cfg, clean_fname, myvariable)
-                except FilteringUtilityError as e:
-                    self.logger.error(str(e))
-                    raise
-
-                # 6) find the one filtered file and stage it
-                out_dir = Path(settings["output_dir"])
-                base_stem = staged_input.stem
-                filtered = out_dir / f"{base_stem}_filtered.nc"
-
-                if not filtered.exists():
-                    self.logger.error(
-                        "^^^^: Expected filtered output but none found at %s", filtered
-                    )
-                    return
-
-                final_file = filtered
-
-                # ===== SAVE A LOCAL COPY OF THE FILTERED NETCDF =====
-                # local_out_dir = Path("/worker/local_debug_output")
-                # local_out_dir.mkdir(parents=True, exist_ok=True)
-
-                # local_copy_path = local_out_dir / final_file.name
-                # shutil.copy(final_file, local_copy_path)
-
-                # self.logger.info(f"Local copy of filtered file saved to: {local_copy_path}")
-
-            # ─── Case 2: Other instrument → just stage original ───
-            else:
-                self.logger.info(
-                    "Non-TEMPO instrument detected (%s). Skipping filtering.",
-                    instrument,
-                )
-                final_file = Path(local_in)
-
-            url = stage(
-                final_file,
-                final_file.name,
-                "application/x-netcdf",
-                location=self.message.stagingLocation,
-                logger=self.logger,
-            )
-
-            # add it to the STAC
-            result.assets["data"] = Asset(
-                href=url,
-                title=final_file.name,
-                media_type="application/x-netcdf",
-                roles=["data"],
-            )
-
-            return result
-
-        finally:
-            shutil.rmtree(workdir)
+        return result
 
 
 def main() -> None:

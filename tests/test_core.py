@@ -64,10 +64,12 @@ def test_parse_full_path():
     assert grp == "product"
     assert var == "vertical_column_stratosphere"
 
-    with pytest.raises(Exception):
-        core.parse_full_path("invalidformat")
+    # No longer raises an exception for root variables
+    #with pytest.raises(Exception):
+    #    core.parse_full_path("invalidformat")
 
 
+@pytest.mark.integration
 def test_process_products(sample_nc_file):
     """
     Integration test for core.process_products using a sample netCDF file and a filtering rule.
@@ -120,6 +122,15 @@ def test_process_products(sample_nc_file):
         }
     }
 
+    metadata = {
+        "instrument": "TEMPO",
+        "product": "NO2",
+        "level": "L3",
+        "version": "V03",
+        "timestamp": "",
+        "sequence": "",
+    }
+
     # Open the original netCDF file (group "product") to count the initial NaN values.
     original_ds = xr.open_dataset(sample_nc_file, group="product")
     orig_da = original_ds["vertical_column_stratosphere"]
@@ -127,7 +138,7 @@ def test_process_products(sample_nc_file):
     original_ds.close()
 
     # Run the processing function which applies the filter and creates the filtered file.
-    core.process_products(settings, config)
+    core.process_products(settings, config, metadata, os.path.basename(sample_nc_file), "product/vertical_column_stratosphere")
 
     # Build the expected filtered file path based on the input file's name.
     base_name = os.path.splitext(os.path.basename(sample_nc_file))[0]
